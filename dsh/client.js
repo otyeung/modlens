@@ -262,6 +262,7 @@ window.__ModuleLoader__.load({
         autoHint: 'Reuse the vision engines already on this machine.',
         notLoggedIn: 'found, not signed in',
         loadFailed: 'load failed',
+        localOnly: 'ModLens settings are available only from a local DSH Web session or the host CLI.',
         retry: 'Retry',
         saveFailed: 'save failed',
         envSourced:
@@ -301,6 +302,7 @@ window.__ModuleLoader__.load({
         autoHint: '自动复用本机已有视觉引擎。',
         notLoggedIn: '已找到，未登录',
         loadFailed: '加载失败',
+        localOnly: '只能在本机 DSH Web 会话或主机命令行中配置 ModLens。',
         retry: '重试',
         saveFailed: '保存失败',
         envSourced: '这些值来自环境变量。保存会把它们写进配置文件，此后该引擎只认配置文件。',
@@ -598,8 +600,9 @@ window.__ModuleLoader__.load({
             .then((next) => {
               if (id !== gen.current) return
               summaryState[1](next)
-              draftState[1](seed(next, next.provider))
               noteState[1]('')
+              if (next.localOnly === true) return
+              draftState[1](seed(next, next.provider))
               return fetch('/modlens/config?discover=1')
                 .then((r) =>
                   r.json().then((body) => {
@@ -661,7 +664,9 @@ window.__ModuleLoader__.load({
 
         var body = null
         if (open) {
-          if (summary === null || draft === null) {
+          if (summary?.localOnly === true) {
+            body = h('p', { style: { padding: '12px 0', fontSize: '13px' } }, t.localOnly)
+          } else if (summary === null || draft === null) {
             body = h(
               'div',
               {
@@ -1182,13 +1187,11 @@ window.__ModuleLoader__.load({
         // The card and its route live and die together: with the host route
         // off (settingsCard: false, or no web profile) a card would only
         // render an error, which is not what turning a feature off means.
-        // Any response at all proves the route exists; only a 404 or a
-        // network failure reads as absent. A 403 is the route's same-origin
-        // loopback fence turning this page away, which is just as permanent,
-        // so the card stays away there too.
+        // A missing route or a DSH/ModLens admission failure should not
+        // mount a card that can only fail its own settings fetch.
         fetch('/modlens/config')
           .then((response) => {
-            if (response.status === 404 || response.status === 403) return
+            if ([401, 403, 404, 503].includes(response.status)) return
             try {
               mountCard(scope, localeRef)
             } catch (error) {

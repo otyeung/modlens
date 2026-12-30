@@ -251,12 +251,16 @@ export function apply(ctx, config = {}) {
   // runs when the service appears and never runs where it does not (headless
   // stays untouched, and the plugin itself never waits on it).
   if (typeof ctx.inject === 'function') {
+    const remoteOrigin = parseRemoteOrigin(config.remoteOrigin)
+    if (config.remoteOrigin !== undefined && !remoteOrigin) {
+      console.error('[modlens] remoteOrigin must be one canonical non-loopback HTTPS origin; remote routes disabled')
+    }
     ctx.inject(['webServer'], (scope) => {
       if (config.pasteToPath !== false) {
         try {
           // scope carries webServer; the plugin's own ctx carries llm for the
           // takeover verdicts.
-          registerPasteRoute(scope, ctx, ownProviders, config)
+          registerPasteRoute(scope, ctx, ownProviders, config, remoteOrigin)
         } catch (error) {
           console.error(`[modlens] paste-to-path route skipped: ${error}`)
         }
@@ -269,7 +273,7 @@ export function apply(ctx, config = {}) {
       // harness (issue #39).
       if (config.settingsCard !== false) {
         try {
-          registerConfigRoute(scope)
+          registerConfigRoute(scope, remoteOrigin)
         } catch (error) {
           console.error(`[modlens] settings card route skipped: ${error}`)
         }
@@ -563,7 +567,7 @@ const PASTE_VERDICT_CAP = 32
  * stands down instead of swallowing pastes into a 404. Bound to the dsh web
  * server, which listens on loopback by default.
  */
-function registerPasteRoute(ctx, host, ownProviders, config = {}) {
+function registerPasteRoute(ctx, host, ownProviders, config, remoteOrigin) {
   const verdicts = new Map()
   // The cache key is only the selector label, which cannot tell two
   // same-named models on different routes apart. A route mounting mid-TTL
@@ -585,11 +589,9 @@ function registerPasteRoute(ctx, host, ownProviders, config = {}) {
     name: 'modlens-paste',
     kind: 'exact',
     path: '/modlens/paste',
-    handler: async (req, res) => {
-      // Same fence as /modlens/config, for the same reason: a page on this
-      // machine, or one rebound onto loopback, must not be able to plant a
-      // file here or read back what the takeover verdict discloses.
-      if (!isTrustedRequest(req)) {
+    auth: remoteOrigin ? 'required' : undefined,
+    handler: async (req, res, peer) => {
+      if (!isLocalRequest(req, remoteOrigin) && !isRemoteRequest(req, remoteOrigin, peer)) {
         res.writeHead(403, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: ROUTE_REFUSAL }))
         return
@@ -625,7 +627,7 @@ function registerPasteRoute(ctx, host, ownProviders, config = {}) {
               }
             }
           }
-          res.writeHead(200, { 'content-type': 'application/json' })
+          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
           res.end(JSON.stringify({ takeover }))
         } catch (error) {
           res.writeHead(500, { 'content-type': 'application/json' })
@@ -675,7 +677,7 @@ function registerPasteRoute(ctx, host, ownProviders, config = {}) {
         // racing it, which is otherwise a coin flip decided by the scheduler.
         lastPasteSweep = sweepExpiredPastes(Date.now(), root)
         void lastPasteSweep
-        res.writeHead(200, { 'content-type': 'application/json' })
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
         res.end(JSON.stringify({ path: file }))
       } catch (error) {
         res.writeHead(500, { 'content-type': 'application/json' })
@@ -2388,6 +2390,23 @@ function isLoopbackHost(hostname) {
   )
 }
 
+function parseRemoteOrigin(value) {
+  if (typeof value !== 'string') return null
+  try {
+    const url = new URL(value)
+    if (
+      url.protocol === 'https:' &&
+      !isLoopbackHost(url.hostname) &&
+      (value === url.origin || value === `${url.origin}/`)
+    ) {
+      return url
+    }
+  } catch {
+    // An invalid setting must not widen the loopback fence.
+  }
+  return null
+}
+
 // Both host routes answer an untrusted request with this exact line. It is
 // one constant so the two fences cannot drift apart, and so the tests can
 // assert the wire contract instead of a copy of it.
@@ -2402,7 +2421,12 @@ const ROUTE_REFUSAL = 'request refused: this route answers same-origin loopback 
  * trustedHosts for /api; this route stays loopback-only, since nothing about
  * editing an API key wants a wider door.
  */
-function isTrustedRequest(req) {
+function isLocalRequest(req, remoteOrigin) {
+  // In proxy deployments, never let a forwarded request with a rewritten
+  // loopback Host take the local branch. These headers cannot grant access.
+  if (remoteOrigin && (req.headers?.forwarded !== undefined || req.headers?.['x-forwarded-host'] !== undefined)) {
+    return false
+  }
   const host = req.headers?.host
   if (typeof host !== 'string' || host === '') return false
   let hostUrl
@@ -2420,6 +2444,19 @@ function isTrustedRequest(req) {
   } catch {
     return false
   }
+}
+
+function isRemoteRequest(req, remoteOrigin, peer) {
+  // DSH WebServer supplies the Peer only after required admission. Older
+  // servers may invoke the handler without it; never infer login from headers.
+  if (!remoteOrigin || peer?.signal?.aborted !== false || peer.principal?.kind !== 'owner') return false
+  const { host: rawHost, origin, 'sec-fetch-site': site } = req.headers ?? {}
+  const host = typeof rawHost === 'string' ? rawHost.toLowerCase() : ''
+  if (host !== remoteOrigin.host && (remoteOrigin.port || host !== `${remoteOrigin.host}:443`)) return false
+  if (site !== undefined && site !== 'same-origin') return false
+  // Same-origin GET fetches often omit Origin. Require it on writes, and
+  // compare the full HTTPS origin whenever present, including its scheme.
+  return origin === remoteOrigin.origin || (origin === undefined && req.method === 'GET')
 }
 
 /**
@@ -2647,19 +2684,24 @@ function registerSponsorRoute(ctx) {
   ctx.effect(() => ctx.webServer.register(route), 'modlens: sponsor banner route')
 }
 
-function registerConfigRoute(ctx) {
+function registerConfigRoute(ctx, remoteOrigin) {
   registerSponsorRoute(ctx)
   const route = {
     name: 'modlens-config',
     kind: 'exact',
     path: '/modlens/config',
-    handler: async (req, res) => {
+    auth: remoteOrigin ? 'required' : undefined,
+    handler: async (req, res, peer) => {
       const send = (status, body) => {
-        res.writeHead(status, { 'content-type': 'application/json' })
+        res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' })
         res.end(JSON.stringify(body))
       }
-      if (!isTrustedRequest(req)) {
-        send(403, { error: ROUTE_REFUSAL })
+      if (!isLocalRequest(req, remoteOrigin)) {
+        if (req.method === 'GET' && isRemoteRequest(req, remoteOrigin, peer)) {
+          send(200, { localOnly: true })
+        } else {
+          send(403, { error: ROUTE_REFUSAL })
+        }
         return
       }
       if (req.method === 'GET') {

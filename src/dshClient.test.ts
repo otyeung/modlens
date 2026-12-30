@@ -1900,6 +1900,19 @@ describe('settings card progressive discovery (#83)', () => {
         expect(card.texts()).not.toContain('Retry');
     });
 
+    it('shows only a local-settings notice for an authenticated remote session', async () => {
+        const card = mount({ deferConfig: true, props: { view: 'page' } });
+        card.resolveConfig(0, { localOnly: true });
+        await flush();
+
+        expect(card.fetchCalls.map((call) => call.url)).toEqual(['/modlens/config']);
+        expect(card.texts()).toContain(
+            'ModLens settings are available only from a local DSH Web session or the host CLI.',
+        );
+        expect(card.texts()).not.toContain('API key');
+        expect(card.texts()).not.toContain('Save');
+    });
+
     it('renders the engine form while local-agent discovery is still in flight', async () => {
         const card = mount();
         card.expand();

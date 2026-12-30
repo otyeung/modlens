@@ -2234,6 +2234,7 @@ describe('dsh paste-to-path host route', () => {
             writeHead: (code: number, headers?: Record<string, string>) => unknown;
             end: (body?: string) => void;
         },
+        peer?: { signal: AbortSignal; principal: { kind: string } },
     ) => Promise<void>;
 
     async function routeOf(
@@ -2253,11 +2254,11 @@ describe('dsh paste-to-path host route', () => {
         const plugin = (await import('../dsh/index.js')) as {
             apply: (ctx: unknown, config?: Record<string, unknown>) => void;
         };
-        const routes: Array<{ name: string; path: string; handler: RouteHandler }> = [];
+        type Route = { name: string; path: string; auth?: string; handler: RouteHandler };
+        const routes: Route[] = [];
         const scoped = {
             webServer: {
-                register: (route: { name: string; path: string; handler: RouteHandler }) =>
-                    routes.push(route),
+                register: (route: Route) => routes.push(route),
             },
             effect: (fn: () => unknown) => fn(),
             // The paste route listens on the webServer scope, not the plugin
@@ -2321,6 +2322,131 @@ describe('dsh paste-to-path host route', () => {
             },
         };
     }
+
+    describe('remote DSH Web routes', () => {
+        const origin = 'https://dsh.example.test';
+        const headers = { host: 'dsh.example.test', 'sec-fetch-site': 'same-origin' };
+        const owner = { signal: new AbortController().signal, principal: { kind: 'owner' } };
+        const png = Buffer.from('89504e470d0a1a0a', 'hex');
+
+        async function registeredRoute(path: string, config: Record<string, unknown> = {}) {
+            const route = (await routeOf(config)).find((candidate) => candidate.path === path);
+            if (!route) throw new Error(`expected a route for ${path}`);
+            return route;
+        }
+
+        it('allows authenticated takeover checks and saves validated images privately', async () => {
+            const paste = await registeredRoute('/modlens/paste', { remoteOrigin: origin });
+            expect(paste.auth).toBe('required');
+            const verdict = fakeRes();
+            await paste.handler(
+                fakeReq('GET', Buffer.alloc(0), paste.path, headers),
+                verdict.res,
+                owner,
+            );
+            expect(verdict.out.code).toBe(200);
+            expect(JSON.parse(verdict.out.body)).toEqual({ takeover: false });
+
+            const result = fakeRes();
+            await paste.handler(
+                fakeReq('POST', png, paste.path, { ...headers, origin }),
+                result.res,
+                owner,
+            );
+            expect(result.out.code).toBe(200);
+            const { path: file } = JSON.parse(result.out.body);
+            expect(fs.readFileSync(file)).toEqual(png);
+            if (process.platform !== 'win32') expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+
+            const rejected = fakeRes();
+            await paste.handler(
+                fakeReq('POST', Buffer.from('not an image'), paste.path, { ...headers, origin }),
+                rejected.res,
+                owner,
+            );
+            expect(rejected.out.code).toBe(400);
+        });
+
+        it('fails closed without opt-in or a live DSH owner Peer and refuses foreign browser requests', async () => {
+            const defaultPaste = await registeredRoute('/modlens/paste');
+            const paste = await registeredRoute('/modlens/paste', { remoteOrigin: origin });
+            const cases = [
+                [defaultPaste, headers, owner],
+                [paste, headers, undefined],
+                [paste, headers, { ...owner, signal: AbortSignal.abort() }],
+                [paste, headers, { ...owner, principal: { kind: 'guest' } }],
+                [
+                    paste,
+                    { ...headers, host: 'other.example.test', 'x-forwarded-host': headers.host },
+                    owner,
+                ],
+                [paste, { ...headers, host: 'dsh.example.test:8443' }, owner],
+                [paste, { ...headers, origin: 'http://dsh.example.test' }, owner],
+                [paste, { ...headers, origin: 'https://other.example.test' }, owner],
+                [paste, { ...headers, origin: 'null' }, owner],
+                [paste, { ...headers, 'sec-fetch-site': 'same-site' }, owner],
+                [paste, { ...headers, 'sec-fetch-site': 'cross-site' }, owner],
+                [
+                    paste,
+                    { ...headers, host: '127.0.0.1:3080', 'x-forwarded-host': headers.host },
+                    owner,
+                ],
+            ] as const;
+            for (const [route, incoming, peer] of cases) {
+                const result = fakeRes();
+                await route.handler(
+                    fakeReq('GET', Buffer.alloc(0), route.path, incoming),
+                    result.res,
+                    peer,
+                );
+                expect(result.out.code).toBe(403);
+            }
+            const result = fakeRes();
+            await paste.handler(fakeReq('POST', png, paste.path, headers), result.res, owner);
+            expect(result.out.code).toBe(403);
+        });
+
+        it.each(['http://dsh.example.test', `${origin}/path`, 'https://localhost'])(
+            'does not enable remote access for invalid origin %s',
+            async (remoteOrigin) => {
+                const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+                try {
+                    const paste = await registeredRoute('/modlens/paste', { remoteOrigin });
+                    expect(paste.auth).toBeUndefined();
+                    const result = fakeRes();
+                    await paste.handler(
+                        fakeReq('GET', Buffer.alloc(0), paste.path, headers),
+                        result.res,
+                        owner,
+                    );
+                    expect(result.out.code).toBe(403);
+                } finally {
+                    error.mockRestore();
+                }
+            },
+        );
+
+        it('exposes only the local-only marker and does not read remote config POST bodies', async () => {
+            const route = await registeredRoute('/modlens/config', { remoteOrigin: origin });
+            expect(route.auth).toBe('required');
+            const summary = fakeRes();
+            await route.handler(
+                fakeReq('GET', Buffer.alloc(0), `${route.path}?discover=1`, headers),
+                summary.res,
+                owner,
+            );
+            expect(summary.out.code).toBe(200);
+            expect(JSON.parse(summary.out.body)).toEqual({ localOnly: true });
+            expect(summary.out.headers['cache-control']).toBe('no-store');
+
+            const result = fakeRes();
+            const request = fakeReq('POST', Buffer.alloc(0), route.path, { ...headers, origin });
+            const readBody = vi.spyOn(request, Symbol.asyncIterator);
+            await route.handler(request, result.res, owner);
+            expect(result.out.code).toBe(403);
+            expect(readBody).not.toHaveBeenCalled();
+        });
+    });
 
     it('releases wrapper ownership when the injected llm scope unloads (#79)', async () => {
         // @ts-expect-error untyped on purpose
@@ -6578,17 +6704,6 @@ describe('a resumed session does not re-read its whole history (#122)', () => {
         );
         return { cli, log };
     }
-
-    /** The most reads the log shows running at once. */
-    const peak = (log: string): number => {
-        let running = 0;
-        let most = 0;
-        for (const mark of fs.readFileSync(log, 'utf-8')) {
-            running += mark === '+' ? 1 : -1;
-            most = Math.max(most, running);
-        }
-        return most;
-    };
 
     /** One plugin instance, the way dsh starts it after a restart. */
     async function start() {

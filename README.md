@@ -90,6 +90,35 @@ On DeepSeek Harness the command line is not the only way in. Settings → Plugin
 
 ![The ModLens vision-engine card in the dsh settings page, shown in Chinese: switch the engine, tick which local CLIs auto mode reuses](https://raw.githubusercontent.com/liustack/modlens/main/assets/demo-dsh-settings-card.jpg)
 
+### Remote DeepSeek Harness Web
+
+ModLens is loopback-only by default. On **DSH Web 0.4.1-alpha.1**, you can opt in to one public HTTPS origin. Edit `$DSH_HOME/profiles/<profile>/cordis.patch.yml` (`DSH_HOME` defaults to `~/.dsh`) and merge this into the existing ModLens plugin entry or add an override for its ID:
+
+```yaml
+- id: modlens
+  config:
+    remoteOrigin: https://dsh2.revenueproven.com
+```
+
+Use the browser-visible HTTPS origin, with a port if it is non-default, and no path, query, or fragment. DSH must also trust that public authority independently. For example, with the `web` profile and TLS terminated at Caddy:
+
+```sh
+dsh --profile web -- --host 127.0.0.1 --port 3080 --no-open \
+  --public-url https://dsh2.revenueproven.com --trusted-host dsh2.revenueproven.com
+```
+
+Serve the whole DSH Web site on that origin. With an HTTP upstream, Caddy's default `reverse_proxy` behavior preserves the public `Host`:
+
+```caddyfile
+dsh2.revenueproven.com {
+    reverse_proxy 127.0.0.1:3080
+}
+```
+
+Remove any special `/modlens/*` rule that rewrites `Host` to loopback. Keep the public `Host`, the DSH session cookie, and the browser's `Origin` and `Sec-Fetch-Site` headers intact. Keep the upstream listener private and use HTTPS at the public edge. Restart DSH and sign in at the public URL so DSH issues a session for that authority.
+
+Authenticated DSH owners can use the normal paste-to-path flow for eligible text-only models. Images are still validated, size-capped, and stored privately on the DSH host. The remote ModLens card only says settings are local: it does not expose engine settings, API keys, or key status, and cannot save changes or open the host config file. Configure the vision engine and credentials from a direct loopback DSH Web session or with `modlens config` on the host.
+
 ## Usage
 
 Once installed, just chat. Paste an image or drop a path, ask anything, and the skill triggers on its own: the image goes to a vision engine and the answer comes back grounded in what it read. Paste once, and later questions about the same image do not need another paste.
